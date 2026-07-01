@@ -418,9 +418,7 @@ class Tracer:
         self._installed = False
         self._wrapped: list[tuple[StarHandlerMetadata, Any]] = []
         self._orig_append: Any = None
-        self._orig_send: Any = None
-        self._orig_send_streaming: Any = None
-        self._orig_platform_send_by_session: Any = None
+        self._patched_methods: list[tuple[type[Any], str, Any]] = []
         self._orig_context_send_message: Any = None
 
     # -- lifecycle --------------------------------------------------------
@@ -435,18 +433,15 @@ class Tracer:
         self._orig_append = star_handlers_registry.append
         star_handlers_registry.append = self._patched_append
 
-        self._orig_send = AstrMessageEvent.send
-        self._orig_send_streaming = AstrMessageEvent.send_streaming
-        AstrMessageEvent.send = self._make_patched_send()
-        AstrMessageEvent.send_streaming = self._make_patched_send_streaming()
-
-        self._orig_platform_send_by_session = Platform.send_by_session
-        Platform.send_by_session = self._make_patched_platform_send_by_session()
+        self._patch_event_send_methods()
+        self._patch_platform_send_methods()
 
         from astrbot.core.star.context import Context
 
         self._orig_context_send_message = Context.send_message
-        Context.send_message = self._make_patched_context_send_message()
+        Context.send_message = self._make_patched_context_send_message(
+            self._orig_context_send_message
+        )
 
         self._installed = True
         logger.debug("[message_trace] tracer installed")
@@ -467,15 +462,12 @@ class Tracer:
                 handler.handler = original
         self._wrapped.clear()
 
-        if self._orig_send is not None:
-            AstrMessageEvent.send = self._orig_send
-            self._orig_send = None
-        if self._orig_send_streaming is not None:
-            AstrMessageEvent.send_streaming = self._orig_send_streaming
-            self._orig_send_streaming = None
-        if self._orig_platform_send_by_session is not None:
-            Platform.send_by_session = self._orig_platform_send_by_session
-            self._orig_platform_send_by_session = None
+        for cls, method_name, original in reversed(self._patched_methods):
+            current = getattr(cls, method_name, None)
+            if getattr(current, "_mt_original", None) is original:
+                setattr(cls, method_name, original)
+        self._patched_methods.clear()
+
         if self._orig_context_send_message is not None:
             from astrbot.core.star.context import Context
 
@@ -544,26 +536,59 @@ class Tracer:
 
     # -- send / session patches ------------------------------------------
 
-    def _make_patched_send(self) -> Callable[..., Any]:
-        orig = self._orig_send
+    def _walk_subclasses(self, cls: type[Any]) -> list[type[Any]]:
+        classes = [cls]
+        for subcls in cls.__subclasses__():
+            classes.extend(self._walk_subclasses(subcls))
+        return classes
+
+    def _patch_method(
+        self, cls: type[Any], method_name: str, factory: Callable[[Any], Any]
+    ) -> None:
+        original = cls.__dict__.get(method_name)
+        if original is None or getattr(original, "_mt_wrapped", False):
+            return
+        patched = factory(original)
+        patched._mt_wrapped = True
+        patched._mt_original = original
+        setattr(cls, method_name, patched)
+        self._patched_methods.append((cls, method_name, original))
+
+    def _patch_event_send_methods(self) -> None:
+        for cls in self._walk_subclasses(AstrMessageEvent):
+            self._patch_method(cls, "send", self._make_patched_send)
+            self._patch_method(cls, "send_streaming", self._make_patched_send_streaming)
+
+    def _patch_platform_send_methods(self) -> None:
+        for cls in self._walk_subclasses(Platform):
+            self._patch_method(
+                cls,
+                "send_by_session",
+                self._make_patched_platform_send_by_session,
+            )
+
+    def _make_patched_send(self, orig: Any) -> Callable[..., Any]:
         tracer = self
 
-        async def patched_send(event: Any, message: Any) -> None:
-            await orig(event, message)
+        async def patched_send(event: Any, *args: Any, **kwargs: Any) -> Any:
+            result = await orig(event, *args, **kwargs)
             if tracer._enabled_check():
+                message = args[0] if args else kwargs.get("message")
                 tracer._emit_send_trace(event=event, kind="send", message=message)
+            return result
 
         return patched_send
 
-    def _make_patched_send_streaming(self) -> Callable[..., Any]:
-        orig = self._orig_send_streaming
+    def _make_patched_send_streaming(self, orig: Any) -> Callable[..., Any]:
         tracer = self
 
-        async def patched_send_streaming(
-            event: Any, generator: Any, use_fallback: bool = False
-        ) -> Any:
-            result = await orig(event, generator, use_fallback)
+        async def patched_send_streaming(event: Any, *args: Any, **kwargs: Any) -> Any:
+            result = await orig(event, *args, **kwargs)
             if tracer._enabled_check():
+                use_fallback = kwargs.get(
+                    "use_fallback",
+                    args[1] if len(args) > 1 else False,
+                )
                 tracer._emit_send_trace(
                     event=event,
                     kind="send_streaming",
@@ -574,35 +599,40 @@ class Tracer:
 
         return patched_send_streaming
 
-    def _make_patched_platform_send_by_session(self) -> Callable[..., Any]:
-        orig = self._orig_platform_send_by_session
+    def _make_patched_platform_send_by_session(self, orig: Any) -> Callable[..., Any]:
         tracer = self
 
         async def patched_send_by_session(
-            platform: Any, session: Any, message_chain: Any
-        ) -> None:
-            await orig(platform, session, message_chain)
+            platform: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            result = await orig(platform, *args, **kwargs)
             if tracer._enabled_check():
+                session = args[0] if args else kwargs.get("session")
+                message_chain = (
+                    args[1] if len(args) > 1 else kwargs.get("message_chain")
+                )
                 tracer._emit_session_send_trace(
                     platform=platform,
                     session=session,
                     message=message_chain,
                     status="sent",
                 )
+            return result
 
         return patched_send_by_session
 
-    def _make_patched_context_send_message(self) -> Callable[..., Any]:
-        orig = self._orig_context_send_message
+    def _make_patched_context_send_message(self, orig: Any) -> Callable[..., Any]:
         tracer = self
 
-        async def patched_send_message(
-            ctx: Any, session: Any, message_chain: Any
-        ) -> Any:
+        async def patched_send_message(ctx: Any, *args: Any, **kwargs: Any) -> Any:
             try:
-                return await orig(ctx, session, message_chain)
+                return await orig(ctx, *args, **kwargs)
             except Exception as exc:
                 if tracer._enabled_check():
+                    session = args[0] if args else kwargs.get("session")
+                    message_chain = (
+                        args[1] if len(args) > 1 else kwargs.get("message_chain")
+                    )
                     tracer._emit_session_send_trace(
                         platform=None,
                         session=session,

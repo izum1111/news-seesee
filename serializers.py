@@ -13,9 +13,10 @@ from .redaction import redact_data
 def safe_json(value: Any, *, limit: int = 20000) -> Any:
     try:
         converted = _to_jsonable(value)
-        encoded = json.dumps(converted, ensure_ascii=False, default=str)
+        redacted = redact_data(converted)
+        encoded = json.dumps(redacted, ensure_ascii=False, default=str)
         if len(encoded) <= limit:
-            return redact_data(converted)
+            return redacted
         return {
             "type": type(value).__name__,
             "truncated": True,

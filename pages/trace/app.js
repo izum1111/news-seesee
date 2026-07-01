@@ -245,13 +245,14 @@ function renderMessageItem(item) {
 async function selectMessage(id) {
   state.selected = id;
   renderMessages();
-  const [message, flow, context, plugins] = await Promise.all([
+  const [message, flow, context, plugins, exported] = await Promise.all([
     apiGet(`/message?id=${encodeURIComponent(id)}`),
     apiGet(`/flow?id=${encodeURIComponent(id)}`),
     apiGet(`/context?id=${encodeURIComponent(id)}`),
     apiGet(`/plugins?id=${encodeURIComponent(id)}`),
+    apiPost("/export", { id }),
   ]);
-  state.detail = { message, flow, context, plugins, exported: null };
+  state.detail = { message, flow, context, plugins, exported };
   renderFlow(flow.nodes || []);
   renderDetail();
 }

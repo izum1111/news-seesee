@@ -26,6 +26,7 @@ from .serializers import (
 from .trace_store import TraceStore
 
 PLUGIN_NAME = "astrbot_plugin_message_trace"
+MAX_SEND_DEDUPE_KEYS = 5000
 
 
 class MessageTracePlugin(Star):
@@ -143,6 +144,7 @@ class MessageTracePlugin(Star):
         if send_key in self._message_ids_by_send:
             return
         self._message_ids_by_send.add(send_key)
+        self._trim_send_dedupe_keys()
         message_snapshot = payload.get("message") or {}
         result_snapshot = payload.get("result")
         direct_send = not result_snapshot
@@ -229,6 +231,7 @@ class MessageTracePlugin(Star):
         if send_key in self._message_ids_by_send:
             return
         self._message_ids_by_send.add(send_key)
+        self._trim_send_dedupe_keys()
 
         message_snapshot = payload.get("message") or {}
         plain_text = self._plain_text_from_core_message(message_snapshot)
@@ -780,3 +783,20 @@ class MessageTracePlugin(Star):
                 },
             },
         )
+        self._cleanup_trace_state(trace_id)
+
+    def _cleanup_trace_state(self, trace_id: str) -> None:
+        self._last_request_id_by_trace.pop(trace_id, None)
+        self._llm_by_trace.pop(trace_id, None)
+        stale_tool_keys = [
+            key for key in self._tool_started_at if key.startswith(f"{trace_id}:")
+        ]
+        for key in stale_tool_keys:
+            self._tool_started_at.pop(key, None)
+
+    def _trim_send_dedupe_keys(self) -> None:
+        overflow = len(self._message_ids_by_send) - MAX_SEND_DEDUPE_KEYS
+        if overflow <= 0:
+            return
+        for key in list(self._message_ids_by_send)[:overflow]:
+            self._message_ids_by_send.discard(key)
