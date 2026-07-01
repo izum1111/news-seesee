@@ -11,7 +11,7 @@ from astrbot.api.star import Context, Star, StarTools
 
 from .api import MessageTraceApi
 from .classifier import normalize_request_context
-from .instrument import Tracer
+from .instrument import Tracer, remember_event_trace
 from .models import new_id, now_ts
 from .serializers import (
     safe_json,
@@ -46,6 +46,7 @@ class MessageTracePlugin(Star):
             consumer=self._consume_core_trace,
             plugin_name=PLUGIN_NAME,
             enabled_check=self._enabled,
+            capture_check=self._capture_enabled,
         )
         self._last_request_id_by_trace: dict[str, str] = {}
         self._tool_started_at: dict[str, float] = {}
@@ -69,6 +70,9 @@ class MessageTracePlugin(Star):
     def _enabled(self) -> bool:
         return bool(self.config.get("enabled", True))
 
+    def _capture_enabled(self, name: str) -> bool:
+        return self._enabled() and bool(self.config.get(name, True))
+
     def _trace_id(self, event: AstrMessageEvent) -> str:
         trace_id = event.get_extra("_message_trace_trace_id", "")
         if not trace_id:
@@ -76,17 +80,51 @@ class MessageTracePlugin(Star):
             trace_id = getattr(trace, "span_id", "") or new_id("trace")
             event.set_extra("_message_trace_trace_id", trace_id)
             event.set_extra("_message_trace_started_at", now_ts())
+        remember_event_trace(event)
         return str(trace_id)
 
     def _consume_core_trace(self, payload: dict[str, Any]) -> None:
         if not self._enabled():
             return
+        if payload.get("type") in {"provider_call_trace", "context_llm_trace"}:
+            self._remember_llm_side_state(payload)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             logger.warning("[message_trace] core trace arrived without running loop")
             return
         loop.create_task(self._handle_core_trace(payload))
+
+    def _remember_llm_side_state(self, payload: dict[str, Any]) -> None:
+        trace_id = str(payload.get("trace_id") or "")
+        if not trace_id:
+            return
+        provider_data = payload.get("provider") or {}
+        request_data = payload.get("request") or {}
+        response_data = payload.get("response") or {}
+        llm_state = self._llm_by_trace.setdefault(trace_id, {"called": True})
+        llm_state.update(
+            {
+                "called": True,
+                "provider_id": str(
+                    provider_data.get("id") or llm_state.get("provider_id", "") or ""
+                ),
+                "model": str(
+                    provider_data.get("model")
+                    or request_data.get("model")
+                    or llm_state.get("model", "")
+                    or "",
+                ),
+                "provider_type": str(
+                    provider_data.get("type") or llm_state.get("provider_type", "")
+                ),
+                "conversation_id": str(
+                    request_data.get("conversation_id")
+                    or llm_state.get("conversation_id", "")
+                ),
+                "usage": response_data.get("usage", llm_state.get("usage", {})),
+            }
+        )
 
     async def _handle_core_trace(self, payload: dict[str, Any]) -> None:
         trace_type = payload.get("type")
@@ -96,6 +134,8 @@ class MessageTracePlugin(Star):
             await self._record_send_trace(payload)
         elif trace_type == "session_send_trace":
             await self._record_session_send_trace(payload)
+        elif trace_type in {"provider_call_trace", "context_llm_trace"}:
+            await self._record_llm_side_trace(payload)
 
     async def _record_handler_trace(self, payload: dict[str, Any]) -> None:
         trace_id = str(payload.get("trace_id") or "")
@@ -148,6 +188,7 @@ class MessageTracePlugin(Star):
         message_snapshot = payload.get("message") or {}
         result_snapshot = payload.get("result")
         direct_send = not result_snapshot
+        llm_state = self._llm_by_trace.get(trace_id, {})
         await self.store.append_jsonl(
             "trace_events.jsonl",
             {
@@ -201,11 +242,11 @@ class MessageTracePlugin(Star):
                     "components": [],
                 },
                 "llm": {
-                    "called": False,
-                    "provider_id": "",
-                    "model": "",
-                    "conversation_id": "",
-                    "usage": {},
+                    "called": bool(llm_state),
+                    "provider_id": str(llm_state.get("provider_id", "")),
+                    "model": str(llm_state.get("model", "")),
+                    "conversation_id": str(llm_state.get("conversation_id", "")),
+                    "usage": llm_state.get("usage", {}),
                 },
                 "output": {
                     "plain_text": plain_text,
@@ -240,6 +281,7 @@ class MessageTracePlugin(Star):
         status = str(payload.get("status") or "sent")
         message_type_text = str(session.get("message_type", ""))
         message_id = new_id("msg")
+        llm_state = self._llm_by_trace.get(trace_id, {})
 
         await self.store.append_jsonl(
             "trace_events.jsonl",
@@ -292,11 +334,11 @@ class MessageTracePlugin(Star):
                     "components": [],
                 },
                 "llm": {
-                    "called": False,
-                    "provider_id": "",
-                    "model": "",
-                    "conversation_id": "",
-                    "usage": {},
+                    "called": bool(llm_state),
+                    "provider_id": str(llm_state.get("provider_id", "")),
+                    "model": str(llm_state.get("model", "")),
+                    "conversation_id": str(llm_state.get("conversation_id", "")),
+                    "usage": llm_state.get("usage", {}),
                 },
                 "output": {
                     "plain_text": plain_text,
@@ -316,6 +358,62 @@ class MessageTracePlugin(Star):
             },
         )
 
+    async def _record_llm_side_trace(self, payload: dict[str, Any]) -> None:
+        trace_id = str(payload.get("trace_id") or "")
+        if not trace_id:
+            return
+        request_id = new_id("req")
+        request_data = payload.get("request") or {}
+        classified = normalize_request_context(trace_id, request_id, request_data)
+        for segment in classified:
+            segment["capture_source"] = str(payload.get("type") or "")
+            segment["capture_kind"] = str(payload.get("kind") or "")
+            await self.store.append_jsonl("context_segments.jsonl", segment)
+
+        provider_data = payload.get("provider") or {}
+        response_data = payload.get("response") or {}
+        llm_state = self._llm_by_trace.setdefault(trace_id, {"called": True})
+        llm_state.update(
+            {
+                "called": True,
+                "provider_id": str(provider_data.get("id", "")),
+                "model": str(
+                    provider_data.get("model")
+                    or request_data.get("model")
+                    or llm_state.get("model", "")
+                    or "",
+                ),
+                "provider_type": str(provider_data.get("type", "")),
+                "conversation_id": str(request_data.get("conversation_id", "")),
+                "usage": response_data.get("usage", llm_state.get("usage", {})),
+                "request_id": request_id,
+            }
+        )
+        if response_data.get("id"):
+            llm_state["response_id"] = response_data.get("id", "")
+
+        await self.store.append_jsonl(
+            "trace_events.jsonl",
+            {
+                "id": new_id("evt"),
+                "trace_id": trace_id,
+                "event_type": str(payload.get("type") or "llm_side_trace"),
+                "timestamp": payload.get("ended_at") or now_ts(),
+                "stage": str(payload.get("kind") or payload.get("type") or ""),
+                "plugin": "",
+                "handler": "",
+                "summary": self._summarize_llm_side_trace(payload, len(classified)),
+                "payload_ref": await self.store.write_payload(
+                    trace_id,
+                    f"{payload.get('type')}_{new_id('payload')}.json",
+                    payload,
+                ),
+                "duration_ms": int(payload.get("duration_ms") or 0),
+                "status": str(payload.get("status") or "ok"),
+                "error": str(payload.get("error") or ""),
+            },
+        )
+
     def _summarize_handler_trace(self, payload: dict[str, Any]) -> str:
         plugin_name = payload.get("plugin_name") or "unknown"
         handler_name = payload.get("handler_name") or "unknown"
@@ -329,6 +427,16 @@ class MessageTracePlugin(Star):
         if plain_text:
             return f"{payload.get('kind', 'send')}: {plain_text[:80]}"
         return str(payload.get("kind") or "send")
+
+    def _summarize_llm_side_trace(
+        self, payload: dict[str, Any], context_count: int
+    ) -> str:
+        kind = str(payload.get("kind") or payload.get("type") or "llm")
+        provider = payload.get("provider") or {}
+        model = provider.get("model") or (payload.get("request") or {}).get("model")
+        status = str(payload.get("status") or "ok")
+        suffix = f", model={model}" if model else ""
+        return f"{kind} {status}, contexts={context_count}{suffix}"
 
     def _provider_snapshot(
         self,
@@ -710,7 +818,8 @@ class MessageTracePlugin(Star):
             (
                 item
                 for item in reversed(trace_events)
-                if item.get("event_type") == "llm_request"
+                if item.get("event_type")
+                in {"llm_request", "provider_call_trace", "context_llm_trace"}
             ),
             None,
         )
@@ -740,7 +849,7 @@ class MessageTracePlugin(Star):
                 "components": trigger.get("components", []),
             },
             "llm": {
-                "called": bool(llm_event),
+                "called": bool(llm_event or llm_state),
                 "provider_id": str(llm_state.get("provider_id", "")),
                 "model": str(llm_state.get("model", "")),
                 "conversation_id": str(llm_state.get("conversation_id", "")),
@@ -781,6 +890,16 @@ class MessageTracePlugin(Star):
                     "chain": final_chain.get("components", []),
                     "component_types": final_chain.get("component_types", []),
                 },
+                **(
+                    {
+                        "event_trace": safe_json(
+                            getattr(event, "trace", None),
+                            limit=80000,
+                        )
+                    }
+                    if self._capture_enabled("capture_event_trace")
+                    else {}
+                ),
             },
         )
         self._cleanup_trace_state(trace_id)

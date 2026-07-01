@@ -1,4 +1,4 @@
-{
+﻿{
   "enabled": {
     "description": "启用消息追踪",
     "type": "bool",
@@ -14,7 +14,37 @@
   "capture_full_context": {
     "description": "保存完整上下文",
     "type": "bool",
-    "hint": "开启后保存完整 system prompt、contexts 和 extra_user_content_parts。可能包含敏感信息。",
+    "hint": "开启后保存完整 system prompt、contexts 和 extra_user_content_parts，可能包含敏感信息。",
+    "default": true
+  },
+  "capture_adapter_handler_diffs": {
+    "description": "追踪普通消息处理器差异",
+    "type": "bool",
+    "hint": "1.2 起默认捕获 AdapterMessageEvent handler 对 event/result/extras 的修改。",
+    "default": true
+  },
+  "capture_direct_provider_calls": {
+    "description": "追踪直接 LLM 调用",
+    "type": "bool",
+    "hint": "1.2 起默认捕获 provider.text_chat/text_chat_stream 与 Context.llm_generate/tool_loop_agent。",
+    "default": true
+  },
+  "capture_tool_handler_diffs": {
+    "description": "追踪本地工具处理器差异",
+    "type": "bool",
+    "hint": "1.2 起默认捕获本地 LLM tool handler 执行前后的 event/result 差异。",
+    "default": true
+  },
+  "capture_event_trace": {
+    "description": "保存 AstrBot TraceSpan 快照",
+    "type": "bool",
+    "hint": "1.2 起在最终 message_sent payload 中保存 event.trace 快照，便于核对核心阶段。",
+    "default": true
+  },
+  "capture_stream_chunks": {
+    "description": "保存流式响应片段",
+    "type": "bool",
+    "hint": "1.2 起默认保存前 200 个 text_chat_stream chunk 的摘要和最终 chunk 统计。",
     "default": true
   }
 }
