@@ -1,0 +1,20 @@
+{
+  "enabled": {
+    "description": "启用消息追踪",
+    "type": "bool",
+    "hint": "关闭后不记录新的消息链路。",
+    "default": true
+  },
+  "retention_days": {
+    "description": "数据保留天数",
+    "type": "int",
+    "hint": "超过该天数的追踪数据可在后续清理任务中删除。",
+    "default": 14
+  },
+  "capture_full_context": {
+    "description": "保存完整上下文",
+    "type": "bool",
+    "hint": "开启后保存完整 system prompt、contexts 和 extra_user_content_parts。可能包含敏感信息。",
+    "default": true
+  }
+}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>消息追踪台</title>
+    <script src="/api/plugin/page/bridge-sdk.js"></script>
+    <link rel="stylesheet" href="./styles.css?v=20260701_trace5" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="toolbar">
+        <div class="brand">
+          <h1>消息追踪台</h1>
+          <span id="health">连接中</span>
+        </div>
+        <div class="filters">
+          <input id="search" type="search" placeholder="搜索消息、会话、模型" />
+          <button id="refresh" type="button" title="刷新">刷新</button>
+          <button id="export" type="button" title="导出当前">导出</button>
+          <button id="clear" type="button" title="清空追踪数据">清空</button>
+        </div>
+      </header>
+
+      <section class="stats" id="stats"></section>
+
+      <section class="workspace">
+        <aside class="messages">
+          <div class="pane-title">最近消息</div>
+          <div id="message-list" class="message-list"></div>
+        </aside>
+
+        <section class="flow">
+          <div class="pane-title">流程时间线</div>
+          <div id="flow-list" class="flow-list"></div>
+        </section>
+
+        <aside class="details">
+          <nav class="tabs">
+            <button class="tab active" data-tab="context" type="button">上下文</button>
+            <button class="tab" data-tab="tools" type="button">工具</button>
+            <button class="tab" data-tab="plugins" type="button">插件</button>
+            <button class="tab" data-tab="raw" type="button">JSON</button>
+          </nav>
+          <div id="detail-panel" class="detail-panel"></div>
+        </aside>
+      </section>
+    </main>
+    <script src="./app.js?v=20260701_trace5"></script>
+  </body>
+</html>
