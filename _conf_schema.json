@@ -1,4 +1,4 @@
-﻿{
+{
   "enabled": {
     "description": "启用消息追踪",
     "type": "bool",
