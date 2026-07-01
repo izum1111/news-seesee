@@ -8,10 +8,10 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.core.utils import plugin_trace
 
 from .api import MessageTraceApi
 from .classifier import normalize_request_context
+from .instrument import Tracer
 from .models import new_id, now_ts
 from .serializers import (
     safe_json,
@@ -41,6 +41,11 @@ class MessageTracePlugin(Star):
         self.taskbook_path = Path(__file__).resolve().with_name("TASKBOOK.md")
         self.store = TraceStore(self.data_dir)
         self.api = MessageTraceApi(self, self.store)
+        self._tracer = Tracer(
+            consumer=self._consume_core_trace,
+            plugin_name=PLUGIN_NAME,
+            enabled_check=self._enabled,
+        )
         self._last_request_id_by_trace: dict[str, str] = {}
         self._tool_started_at: dict[str, float] = {}
         self._message_ids_by_send: set[str] = set()
@@ -49,7 +54,7 @@ class MessageTracePlugin(Star):
     async def initialize(self) -> None:
         self.store.ensure()
         self.api.register_routes()
-        plugin_trace.register_trace_consumer(self._consume_core_trace)
+        self._tracer.install()
         logger.info(
             "[message_trace] loaded. Taskbook: %s, data_dir: %s",
             self.taskbook_path,
@@ -57,7 +62,7 @@ class MessageTracePlugin(Star):
         )
 
     async def terminate(self) -> None:
-        plugin_trace.unregister_trace_consumer(self._consume_core_trace)
+        self._tracer.uninstall()
         logger.info("[message_trace] terminated.")
 
     def _enabled(self) -> bool:

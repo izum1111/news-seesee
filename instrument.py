@@ -1,0 +1,727 @@
+from __future__ import annotations
+
+import time
+import traceback
+import uuid
+from collections.abc import Callable
+from copy import deepcopy
+from typing import Any
+
+from astrbot.api import logger
+from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from astrbot.core.platform.platform import Platform
+from astrbot.core.star.star import star_map
+from astrbot.core.star.star_handler import (
+    EventType,
+    StarHandlerMetadata,
+    star_handlers_registry,
+)
+
+TraceConsumer = Callable[[dict[str, Any]], None]
+
+_MAX_DIFF_TEXT = 1200
+
+
+# ---------------------------------------------------------------------------
+# snapshot / diff / serialize helpers
+#
+# These are pure utilities ported from the former core helper so that the
+# plugin no longer depends on ``astrbot.core.utils.plugin_trace``.  They only
+# read object state and build JSON-friendly snapshots; nothing here performs
+# network or disk IO.
+# ---------------------------------------------------------------------------
+
+
+def safe_jsonable(value: Any, *, max_depth: int = 6) -> Any:
+    return _safe_jsonable(value, max_depth=max_depth, seen=set())
+
+
+def snapshot_event(event: Any, args: tuple[Any, ...] = ()) -> dict[str, Any]:
+    """Capture event state that can affect conversation behavior."""
+    return {
+        "time": time.time(),
+        "event": _event_identity(event),
+        "stopped": _safe_call(event, "is_stopped", False),
+        "call_llm": getattr(event, "call_llm", None),
+        "has_send_oper": getattr(event, "_has_send_oper", None),
+        "extras": safe_jsonable(_safe_call(event, "get_extra", {}), max_depth=5),
+        "result": _serialize_result(_safe_call(event, "get_result", None)),
+        "args": [_serialize_trace_arg(arg) for arg in args],
+    }
+
+
+def diff_snapshots(
+    before: dict[str, Any], after: dict[str, Any]
+) -> list[dict[str, Any]]:
+    diffs: list[dict[str, Any]] = []
+    _diff_value("", before, after, diffs)
+    return diffs
+
+
+def _diff_value(
+    path: str, before: Any, after: Any, diffs: list[dict[str, Any]]
+) -> None:
+    if before == after:
+        return
+
+    if isinstance(before, dict) and isinstance(after, dict):
+        keys = sorted(set(before) | set(after))
+        for key in keys:
+            child_path = f"{path}.{key}" if path else str(key)
+            if key not in before:
+                diffs.append(
+                    {"path": child_path, "type": "added", "after": _shorten(after[key])}
+                )
+            elif key not in after:
+                diffs.append(
+                    {
+                        "path": child_path,
+                        "type": "removed",
+                        "before": _shorten(before[key]),
+                    }
+                )
+            else:
+                _diff_value(child_path, before[key], after[key], diffs)
+        return
+
+    if isinstance(before, list) and isinstance(after, list):
+        common = min(len(before), len(after))
+        for idx in range(common):
+            _diff_value(f"{path}[{idx}]", before[idx], after[idx], diffs)
+        for idx in range(common, len(after)):
+            diffs.append(
+                {
+                    "path": f"{path}[{idx}]",
+                    "type": "added",
+                    "after": _shorten(after[idx]),
+                }
+            )
+        for idx in range(common, len(before)):
+            diffs.append(
+                {
+                    "path": f"{path}[{idx}]",
+                    "type": "removed",
+                    "before": _shorten(before[idx]),
+                }
+            )
+        return
+
+    diffs.append(
+        {
+            "path": path or "$",
+            "type": "changed",
+            "before": _shorten(before),
+            "after": _shorten(after),
+        }
+    )
+
+
+def _event_trace_id(event: Any) -> str:
+    get_extra = getattr(event, "get_extra", None)
+    if callable(get_extra):
+        try:
+            trace_id = get_extra("_message_trace_trace_id", "")
+            if isinstance(trace_id, str) and trace_id:
+                return trace_id
+        except Exception:
+            pass
+    trace = getattr(event, "trace", None)
+    span_id = getattr(trace, "span_id", None)
+    if isinstance(span_id, str) and span_id:
+        return span_id
+    return str(id(event))
+
+
+def _event_identity(event: Any) -> dict[str, Any]:
+    return {
+        "platform_id": _safe_call(event, "get_platform_id", ""),
+        "platform_name": _safe_call(event, "get_platform_name", ""),
+        "message_type": str(_safe_call(event, "get_message_type", "")),
+        "unified_msg_origin": getattr(event, "unified_msg_origin", ""),
+        "session_id": getattr(event, "session_id", ""),
+        "group_id": _safe_call(event, "get_group_id", ""),
+        "sender_id": _safe_call(event, "get_sender_id", ""),
+        "sender_name": _safe_call(event, "get_sender_name", ""),
+        "message_str": getattr(event, "message_str", ""),
+        "message_outline": _safe_call(event, "get_message_outline", ""),
+        "is_at_or_wake_command": getattr(event, "is_at_or_wake_command", False),
+        "plugins_name": getattr(event, "plugins_name", None),
+    }
+
+
+def _serialize_trace_arg(arg: Any) -> Any:
+    class_name = arg.__class__.__name__ if arg is not None else None
+    if class_name == "ProviderRequest":
+        return _serialize_provider_request(arg)
+    if class_name == "LLMResponse":
+        return _serialize_llm_response(arg)
+    if class_name == "ContextWrapper":
+        return _serialize_run_context(arg)
+    if class_name == "FunctionTool":
+        return _serialize_tool(arg)
+    return {
+        "class": class_name,
+        "value": safe_jsonable(arg, max_depth=4),
+    }
+
+
+def _serialize_provider_request(req: Any) -> dict[str, Any]:
+    conversation = getattr(req, "conversation", None)
+    func_tool = getattr(req, "func_tool", None)
+    tool_names: list[str] = []
+    if func_tool is not None and hasattr(func_tool, "names"):
+        try:
+            tool_names = list(func_tool.names())
+        except Exception:
+            tool_names = []
+    return {
+        "class": "ProviderRequest",
+        "prompt": getattr(req, "prompt", None),
+        "session_id": getattr(req, "session_id", None),
+        "image_urls": safe_jsonable(getattr(req, "image_urls", []), max_depth=3),
+        "audio_urls": safe_jsonable(getattr(req, "audio_urls", []), max_depth=3),
+        "extra_user_content_parts": safe_jsonable(
+            getattr(req, "extra_user_content_parts", []),
+            max_depth=6,
+        ),
+        "contexts": safe_jsonable(getattr(req, "contexts", []), max_depth=7),
+        "system_prompt": getattr(req, "system_prompt", ""),
+        "conversation": {
+            "cid": getattr(conversation, "cid", None),
+            "persona_id": getattr(conversation, "persona_id", None),
+        }
+        if conversation is not None
+        else None,
+        "tool_calls_result": safe_jsonable(
+            getattr(req, "tool_calls_result", None),
+            max_depth=6,
+        ),
+        "model": getattr(req, "model", None),
+        "func_tool_names": tool_names,
+    }
+
+
+def _serialize_llm_response(response: Any) -> dict[str, Any]:
+    return {
+        "class": "LLMResponse",
+        "role": getattr(response, "role", None),
+        "completion_text": getattr(response, "completion_text", None),
+        "result_chain": _serialize_message_chain(
+            getattr(response, "result_chain", None)
+        ),
+        "tools_call_args": safe_jsonable(getattr(response, "tools_call_args", [])),
+        "tools_call_name": safe_jsonable(getattr(response, "tools_call_name", [])),
+        "tools_call_ids": safe_jsonable(getattr(response, "tools_call_ids", [])),
+        "reasoning_content": getattr(response, "reasoning_content", None),
+        "is_chunk": getattr(response, "is_chunk", None),
+        "id": getattr(response, "id", None),
+        "usage": safe_jsonable(getattr(response, "usage", None), max_depth=3),
+    }
+
+
+def _serialize_run_context(run_context: Any) -> dict[str, Any]:
+    return {
+        "class": "ContextWrapper",
+        "messages": safe_jsonable(getattr(run_context, "messages", []), max_depth=7),
+        "tool_call_timeout": getattr(run_context, "tool_call_timeout", None),
+    }
+
+
+def _serialize_tool(tool: Any) -> dict[str, Any]:
+    return {
+        "class": "FunctionTool",
+        "name": getattr(tool, "name", None),
+        "description": getattr(tool, "description", None),
+    }
+
+
+def _serialize_result(result: Any) -> Any:
+    if result is None:
+        return None
+    return {
+        "class": result.__class__.__name__,
+        "result_type": str(getattr(result, "result_type", "")),
+        "result_content_type": str(getattr(result, "result_content_type", "")),
+        "chain": _serialize_message_chain(result),
+        "plain_text": _safe_plain_text(result),
+        "use_t2i": getattr(result, "use_t2i_", None),
+        "use_markdown": getattr(result, "use_markdown_", None),
+        "type": getattr(result, "type", None),
+    }
+
+
+def _serialize_message_chain(chain_or_result: Any) -> Any:
+    if chain_or_result is None:
+        return None
+    chain = getattr(chain_or_result, "chain", None)
+    if chain is None and isinstance(chain_or_result, list):
+        chain = chain_or_result
+    if chain is None:
+        return safe_jsonable(chain_or_result, max_depth=4)
+    return [_serialize_component(comp) for comp in chain]
+
+
+def _serialize_component(comp: Any) -> dict[str, Any]:
+    data: Any = None
+    for method_name in ("model_dump", "dict", "toDict"):
+        method = getattr(comp, method_name, None)
+        if callable(method):
+            try:
+                data = method()
+                break
+            except Exception:
+                data = None
+    if data is None:
+        data = getattr(comp, "__dict__", str(comp))
+    return {
+        "class": comp.__class__.__name__,
+        "type": str(getattr(comp, "type", "")),
+        "data": safe_jsonable(data, max_depth=5),
+        "plain_text": getattr(comp, "text", None),
+    }
+
+
+def _safe_call(obj: Any, method_name: str, default: Any = None) -> Any:
+    method = getattr(obj, method_name, None)
+    if not callable(method):
+        return default
+    try:
+        return method()
+    except Exception:
+        return default
+
+
+def _safe_plain_text(result: Any) -> str:
+    method = getattr(result, "get_plain_text", None)
+    if not callable(method):
+        return ""
+    try:
+        return method(with_other_comps_mark=True)
+    except TypeError:
+        try:
+            return method()
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+
+
+def _error_payload(error: BaseException | None) -> dict[str, Any] | None:
+    if error is None:
+        return None
+    return {
+        "type": error.__class__.__name__,
+        "message": str(error),
+        "traceback": traceback.format_exc(),
+    }
+
+
+def _safe_jsonable(value: Any, *, max_depth: int, seen: set[int]) -> Any:
+    if max_depth < 0:
+        return _short_repr(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    value_id = id(value)
+    if value_id in seen:
+        return "[Circular]"
+    seen.add(value_id)
+    try:
+        if isinstance(value, dict):
+            return {
+                str(k): _safe_jsonable(v, max_depth=max_depth - 1, seen=seen)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple, set)):
+            return [
+                _safe_jsonable(item, max_depth=max_depth - 1, seen=seen)
+                for item in value
+            ]
+        if hasattr(value, "model_dump"):
+            return _safe_jsonable(
+                value.model_dump(), max_depth=max_depth - 1, seen=seen
+            )
+        if hasattr(value, "dict"):
+            return _safe_jsonable(value.dict(), max_depth=max_depth - 1, seen=seen)
+        if hasattr(value, "__dict__"):
+            return _safe_jsonable(
+                {
+                    k: v
+                    for k, v in vars(value).items()
+                    if not callable(v) and not k.startswith("__")
+                },
+                max_depth=max_depth - 1,
+                seen=seen,
+            )
+        return _short_repr(value)
+    finally:
+        seen.discard(value_id)
+
+
+def _short_repr(value: Any) -> str:
+    text = repr(value)
+    return (
+        text
+        if len(text) <= _MAX_DIFF_TEXT
+        else text[:_MAX_DIFF_TEXT] + "...[truncated]"
+    )
+
+
+def _shorten(value: Any) -> Any:
+    try:
+        copied = deepcopy(value)
+    except Exception:
+        return _short_repr(value)
+    return _shorten_strings(copied)
+
+
+def _shorten_strings(value: Any) -> Any:
+    if isinstance(value, str):
+        return (
+            value
+            if len(value) <= _MAX_DIFF_TEXT
+            else value[:_MAX_DIFF_TEXT] + "...[truncated]"
+        )
+    if isinstance(value, list):
+        return [_shorten_strings(item) for item in value[:30]]
+    if isinstance(value, dict):
+        return {k: _shorten_strings(v) for k, v in list(value.items())[:40]}
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Tracer: installs lightweight instrumentation entirely from within the plugin
+# so that handler diffs, direct ``event.send()`` and ``send_by_session()``
+# traffic can be observed without relying on any core trace module.
+# ---------------------------------------------------------------------------
+
+
+class Tracer:
+    """Monkey-patches the clean core to emit trace payloads to a consumer.
+
+    All patching code lives in the plugin folder. ``install`` wraps the hook
+    handlers registered in ``star_handlers_registry`` and replaces the base
+    ``send`` / ``send_streaming`` / ``send_by_session`` / ``Context.send_message``
+    methods with thin wrappers that emit payloads. ``uninstall`` restores the
+    originals.
+    """
+
+    def __init__(
+        self,
+        *,
+        consumer: TraceConsumer,
+        plugin_name: str,
+        enabled_check: Callable[[], bool],
+    ) -> None:
+        self._consumer = consumer
+        self._plugin_name = plugin_name
+        self._enabled_check = enabled_check
+        self._installed = False
+        self._wrapped: list[tuple[StarHandlerMetadata, Any]] = []
+        self._orig_append: Any = None
+        self._orig_send: Any = None
+        self._orig_send_streaming: Any = None
+        self._orig_platform_send_by_session: Any = None
+        self._orig_context_send_message: Any = None
+
+    # -- lifecycle --------------------------------------------------------
+
+    def install(self) -> None:
+        if self._installed:
+            return
+
+        for handler in list(star_handlers_registry._handlers):
+            self._wrap_handler(handler)
+
+        self._orig_append = star_handlers_registry.append
+        star_handlers_registry.append = self._patched_append
+
+        self._orig_send = AstrMessageEvent.send
+        self._orig_send_streaming = AstrMessageEvent.send_streaming
+        AstrMessageEvent.send = self._make_patched_send()
+        AstrMessageEvent.send_streaming = self._make_patched_send_streaming()
+
+        self._orig_platform_send_by_session = Platform.send_by_session
+        Platform.send_by_session = self._make_patched_platform_send_by_session()
+
+        from astrbot.core.star.context import Context
+
+        self._orig_context_send_message = Context.send_message
+        Context.send_message = self._make_patched_context_send_message()
+
+        self._installed = True
+        logger.debug("[message_trace] tracer installed")
+
+    def uninstall(self) -> None:
+        if not self._installed:
+            return
+
+        if self._orig_append is not None:
+            # Remove the instance attribute we added so the original class
+            # method is revealed again.
+            star_handlers_registry.__dict__.pop("append", None)
+            self._orig_append = None
+
+        for handler, original in self._wrapped:
+            current = handler.handler
+            if getattr(current, "_mt_original", None) is original:
+                handler.handler = original
+        self._wrapped.clear()
+
+        if self._orig_send is not None:
+            AstrMessageEvent.send = self._orig_send
+            self._orig_send = None
+        if self._orig_send_streaming is not None:
+            AstrMessageEvent.send_streaming = self._orig_send_streaming
+            self._orig_send_streaming = None
+        if self._orig_platform_send_by_session is not None:
+            Platform.send_by_session = self._orig_platform_send_by_session
+            self._orig_platform_send_by_session = None
+        if self._orig_context_send_message is not None:
+            from astrbot.core.star.context import Context
+
+            Context.send_message = self._orig_context_send_message
+            self._orig_context_send_message = None
+
+        self._installed = False
+        logger.debug("[message_trace] tracer uninstalled")
+
+    # -- handler wrapping -------------------------------------------------
+
+    def _is_self_handler(self, handler: StarHandlerMetadata) -> bool:
+        try:
+            md = star_map.get(handler.handler_module_path)
+            return md is not None and md.name == self._plugin_name
+        except Exception:
+            return False
+
+    def _wrap_handler(self, handler: StarHandlerMetadata) -> None:
+        original = handler.handler
+        if getattr(original, "_mt_wrapped", False):
+            return
+        # AdapterMessageEvent handlers run through ``call_handler`` and may be
+        # async generators (onion model); wrapping them with a coroutine would
+        # break the yield protocol. The former core helper only instrumented
+        # ``call_event_hook`` handlers, so we skip message handlers too.
+        if handler.event_type == EventType.AdapterMessageEvent:
+            return
+        if self._is_self_handler(handler):
+            return
+
+        hook_type = handler.event_type
+        tracer = self
+
+        async def wrapped(event: Any, *args: Any, **kwargs: Any) -> Any:
+            if not tracer._enabled_check():
+                return await original(event, *args, **kwargs)
+            started_at = time.time()
+            before = snapshot_event(event, args)
+            error: BaseException | None = None
+            try:
+                return await original(event, *args, **kwargs)
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                after = snapshot_event(event, args)
+                tracer._emit_handler_trace(
+                    event=event,
+                    hook_type=hook_type,
+                    handler=handler,
+                    before=before,
+                    after=after,
+                    started_at=started_at,
+                    error=error,
+                )
+
+        wrapped._mt_wrapped = True
+        wrapped._mt_original = original
+        handler.handler = wrapped
+        self._wrapped.append((handler, original))
+
+    def _patched_append(self, handler: StarHandlerMetadata) -> None:
+        self._orig_append(handler)
+        self._wrap_handler(handler)
+
+    # -- send / session patches ------------------------------------------
+
+    def _make_patched_send(self) -> Callable[..., Any]:
+        orig = self._orig_send
+        tracer = self
+
+        async def patched_send(event: Any, message: Any) -> None:
+            await orig(event, message)
+            if tracer._enabled_check():
+                tracer._emit_send_trace(event=event, kind="send", message=message)
+
+        return patched_send
+
+    def _make_patched_send_streaming(self) -> Callable[..., Any]:
+        orig = self._orig_send_streaming
+        tracer = self
+
+        async def patched_send_streaming(
+            event: Any, generator: Any, use_fallback: bool = False
+        ) -> Any:
+            result = await orig(event, generator, use_fallback)
+            if tracer._enabled_check():
+                tracer._emit_send_trace(
+                    event=event,
+                    kind="send_streaming",
+                    message=None,
+                    use_fallback=use_fallback,
+                )
+            return result
+
+        return patched_send_streaming
+
+    def _make_patched_platform_send_by_session(self) -> Callable[..., Any]:
+        orig = self._orig_platform_send_by_session
+        tracer = self
+
+        async def patched_send_by_session(
+            platform: Any, session: Any, message_chain: Any
+        ) -> None:
+            await orig(platform, session, message_chain)
+            if tracer._enabled_check():
+                tracer._emit_session_send_trace(
+                    platform=platform,
+                    session=session,
+                    message=message_chain,
+                    status="sent",
+                )
+
+        return patched_send_by_session
+
+    def _make_patched_context_send_message(self) -> Callable[..., Any]:
+        orig = self._orig_context_send_message
+        tracer = self
+
+        async def patched_send_message(
+            ctx: Any, session: Any, message_chain: Any
+        ) -> Any:
+            try:
+                return await orig(ctx, session, message_chain)
+            except Exception as exc:
+                if tracer._enabled_check():
+                    tracer._emit_session_send_trace(
+                        platform=None,
+                        session=session,
+                        message=message_chain,
+                        status="failed",
+                        error=str(exc),
+                    )
+                raise
+
+        return patched_send_message
+
+    # -- payload builders -------------------------------------------------
+
+    def _dispatch(self, payload: dict[str, Any]) -> None:
+        try:
+            self._consumer(payload)
+        except Exception:
+            logger.warning("[message_trace] trace consumer failed", exc_info=True)
+
+    def _emit_handler_trace(
+        self,
+        *,
+        event: Any,
+        hook_type: Any,
+        handler: StarHandlerMetadata,
+        before: dict[str, Any],
+        after: dict[str, Any],
+        started_at: float,
+        error: BaseException | None = None,
+    ) -> None:
+        plugin_name = None
+        plugin_display_name = None
+        try:
+            md = star_map.get(handler.handler_module_path)
+            if md:
+                plugin_name = md.name
+                plugin_display_name = md.display_name
+        except Exception:
+            plugin_name = None
+
+        extras = getattr(handler, "extras_configs", None)
+        payload = {
+            "type": "handler_trace",
+            "trace_id": _event_trace_id(event),
+            "hook_type": getattr(hook_type, "name", str(hook_type)),
+            "plugin_name": plugin_name,
+            "plugin_display_name": plugin_display_name,
+            "handler_name": getattr(handler, "handler_name", None)
+            or getattr(getattr(handler, "handler", None), "__name__", None),
+            "handler_full_name": getattr(handler, "handler_full_name", None),
+            "handler_module_path": getattr(handler, "handler_module_path", None),
+            "priority": extras.get("priority") if extras else None,
+            "started_at": started_at,
+            "ended_at": time.time(),
+            "duration_ms": int((time.time() - started_at) * 1000),
+            "before": before,
+            "after": after,
+            "diffs": diff_snapshots(before, after),
+            "error": _error_payload(error),
+        }
+        self._dispatch(payload)
+
+    def _emit_send_trace(
+        self,
+        *,
+        event: Any,
+        kind: str,
+        message: Any = None,
+        use_fallback: bool | None = None,
+    ) -> None:
+        payload = {
+            "type": "send_trace",
+            "trace_id": _event_trace_id(event),
+            "kind": kind,
+            "time": time.time(),
+            "event": _event_identity(event),
+            "message": _serialize_message_chain(message),
+            "use_fallback": use_fallback,
+            "result": _serialize_result(_safe_call(event, "get_result", None)),
+            "extras": safe_jsonable(_safe_call(event, "get_extra", {}), max_depth=4),
+        }
+        self._dispatch(payload)
+
+    def _emit_session_send_trace(
+        self,
+        *,
+        platform: Any,
+        session: Any,
+        message: Any = None,
+        status: str = "sent",
+        error: str = "",
+    ) -> None:
+        meta = None
+        try:
+            meta = platform.meta() if platform is not None else None
+        except Exception:
+            meta = None
+        session_text = str(session or "")
+        payload = {
+            "type": "session_send_trace",
+            "trace_id": f"session_send_{uuid.uuid4().hex}",
+            "kind": "send_by_session",
+            "time": time.time(),
+            "status": status,
+            "error": error,
+            "platform": {
+                "id": getattr(meta, "id", "") if meta else "",
+                "name": getattr(meta, "name", "") if meta else "",
+                "display_name": getattr(meta, "adapter_display_name", "")
+                if meta
+                else "",
+            },
+            "session": {
+                "unified_msg_origin": session_text,
+                "platform_name": getattr(session, "platform_name", ""),
+                "platform_id": getattr(session, "platform_id", ""),
+                "message_type": str(getattr(session, "message_type", "")),
+                "session_id": getattr(session, "session_id", ""),
+            },
+            "message": _serialize_message_chain(message),
+        }
+        self._dispatch(payload)
