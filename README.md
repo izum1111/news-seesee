@@ -1,4 +1,4 @@
-﻿# astrbot_plugin_message_trace
+# astrbot_plugin_message_trace
 
 消息追踪台是一个本地审计插件，用来记录并可视化 AstrBot 每条 bot 消息的生成链路。它关注的不是普通聊天记录，而是回答这些问题：
 
@@ -9,6 +9,16 @@
 - 如果插件或上下文修改了 event/result/extras，修改发生在哪个阶段？
 
 所有补强都在本插件目录内完成，不需要修改 AstrBot 底层文件。
+
+## 1.3 更新内容
+
+1.3 实现语义溯源功能的本地 MVP/标准模式，严格限制在插件目录内，不修改 AstrBot 底层文件。
+
+- 新增 `/provenance`、`/provenance/run`、`/provenance/clear` API。
+- 新增 `semantic_provenance.jsonl` 与 `semantic_provenance_runs.jsonl` 持久化结果。
+- 新增本地 claim 拆解、结构化分块、BM25、anchor match、来源先验、规则 NLI、span 定位、冲突检测、无明确来源 / 模型常识标记。
+- WebUI 新增“语义溯源”Tab，可对单条消息发起分析、查看 top sources、claims、未归因项和 warnings。
+- 默认不调用外部 LLM judge，不会把上下文发出；相关配置已预留。
 
 ## 1.2 更新内容
 
@@ -54,6 +64,8 @@ trace_events.jsonl
 context_segments.jsonl
 tool_calls.jsonl
 plugin_diffs.jsonl
+semantic_provenance.jsonl
+semantic_provenance_runs.jsonl
 payloads/
 ```
 
@@ -96,6 +108,10 @@ GET  /astrbot_plugin_message_trace/config
 POST /astrbot_plugin_message_trace/config
 POST /astrbot_plugin_message_trace/export
 POST /astrbot_plugin_message_trace/clear
+GET  /astrbot_plugin_message_trace/provenance
+POST /astrbot_plugin_message_trace/provenance
+GET  /astrbot_plugin_message_trace/provenance/run
+POST /astrbot_plugin_message_trace/provenance/clear
 ```
 
 在 Dashboard 中实际会通过插件页桥接转发到：
@@ -121,7 +137,11 @@ _conf_schema.json
 - `capture_direct_provider_calls`：捕获直接 provider / SDK LLM 调用。
 - `capture_tool_handler_diffs`：捕获本地 tool handler 差异。
 - `capture_event_trace`：最终发送 payload 中保存 AstrBot TraceSpan 快照。
-- `capture_stream_chunks`：保存流式响应 chunk 摘要。
+- capture_stream_chunks：保存流式响应 chunk 摘要。
+- provenance_allow_external_llm_judge：是否允许语义溯源外部 judge，默认关闭。
+- provenance_max_claims：单次输出最多拆解的 claim 数。
+- provenance_max_chunks：来源文本最多保留的候选 chunk 数。
+- provenance_max_candidates_per_claim：每个 claim 最多保留的候选来源数。
 
 ## 隐私说明
 
@@ -168,3 +188,24 @@ uv run main.py
 - 大上下文会写入本地 JSONL 和 payload 文件，长期运行需要定期清理或后续迁移 SQLite。
 - 主动发送链路没有天然输入事件时，插件会按 session 尽力关联最近 trace；如果同一 session 内并发主动发送很多消息，仍可能需要人工结合时间线核对。
 - Provider 调用和核心 hook 可能同时记录同一次 LLM 请求，这是为了保留“核心视角”和“最终 provider 参数视角”，语义溯源时应按 request_id、时间和 payload 类型去重或交叉验证。
+
+## 语义溯源
+
+语义溯源用于对某条已记录消息做后验归因分析。当前版本使用本地混合评分：claim 拆解、来源分块、BM25、关键词/实体锚点、来源优先级、规则 NLI、证据 span 定位、冲突检测和未归因标记。
+
+它会允许以下结论，不会为了凑 top-k 硬找来源：
+
+- `model_prior`：更可能来自模型常识。
+- `no_clear_source`：无明确来源。
+- `multi_source_fused`：多个来源融合影响。
+- `unsupported_output`：上下文中缺少支持证据。
+
+结果文件：
+
+```text
+semantic_provenance.jsonl
+semantic_provenance_runs.jsonl
+payloads/<trace_id>/semantic_provenance_<run_id>.json
+```
+
+默认不调用外部 LLM judge；如果后续开启外部 judge，应先确认脱敏与隐私配置。

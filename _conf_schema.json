@@ -2,49 +2,73 @@
   "enabled": {
     "description": "启用消息追踪",
     "type": "bool",
-    "hint": "关闭后不记录新的消息链路。",
+    "hint": "关闭后不记录新的消息生成链路。",
     "default": true
   },
   "retention_days": {
     "description": "数据保留天数",
     "type": "int",
-    "hint": "超过该天数的追踪数据可在后续清理任务中删除。",
+    "hint": "超过该天数的追踪数据可由后续清理任务删除。",
     "default": 14
   },
   "capture_full_context": {
     "description": "保存完整上下文",
     "type": "bool",
-    "hint": "开启后保存完整 system prompt、contexts 和 extra_user_content_parts，可能包含敏感信息。",
+    "hint": "保存 system prompt、contexts 和 extra_user_content_parts，可能包含敏感信息。",
     "default": true
   },
   "capture_adapter_handler_diffs": {
     "description": "追踪普通消息处理器差异",
     "type": "bool",
-    "hint": "1.2 起默认捕获 AdapterMessageEvent handler 对 event/result/extras 的修改。",
+    "hint": "捕获 AdapterMessageEvent handler 对 event、result、extras 的修改。",
     "default": true
   },
   "capture_direct_provider_calls": {
     "description": "追踪直接 LLM 调用",
     "type": "bool",
-    "hint": "1.2 起默认捕获 provider.text_chat/text_chat_stream 与 Context.llm_generate/tool_loop_agent。",
+    "hint": "捕获 provider.text_chat、text_chat_stream 以及 Context.llm_generate、tool_loop_agent。",
     "default": true
   },
   "capture_tool_handler_diffs": {
     "description": "追踪本地工具处理器差异",
     "type": "bool",
-    "hint": "1.2 起默认捕获本地 LLM tool handler 执行前后的 event/result 差异。",
+    "hint": "捕获本地 LLM tool handler 执行前后的 event、result 差异。",
     "default": true
   },
   "capture_event_trace": {
     "description": "保存 AstrBot TraceSpan 快照",
     "type": "bool",
-    "hint": "1.2 起在最终 message_sent payload 中保存 event.trace 快照，便于核对核心阶段。",
+    "hint": "在 message_sent payload 中保存 event.trace 快照，便于核对核心阶段。",
     "default": true
   },
   "capture_stream_chunks": {
     "description": "保存流式响应片段",
     "type": "bool",
-    "hint": "1.2 起默认保存前 200 个 text_chat_stream chunk 的摘要和最终 chunk 统计。",
+    "hint": "保存前 200 个 text_chat_stream chunk 的摘要和最终 chunk 数量。",
     "default": true
+  },
+  "provenance_allow_external_llm_judge": {
+    "description": "允许语义溯源调用外部 LLM judge",
+    "type": "bool",
+    "hint": "默认关闭。关闭时只使用本地 BM25、锚点和规则 NLI，不会把上下文发送给外部模型。",
+    "default": false
+  },
+  "provenance_max_claims": {
+    "description": "语义溯源最大 claim 数",
+    "type": "int",
+    "hint": "单次输出最多拆解出的原子 claim 数量。",
+    "default": 20
+  },
+  "provenance_max_chunks": {
+    "description": "语义溯源最大 chunk 数",
+    "type": "int",
+    "hint": "来源文本结构化分块后最多保留的候选 chunk 数。",
+    "default": 300
+  },
+  "provenance_max_candidates_per_claim": {
+    "description": "每个 claim 最大候选数",
+    "type": "int",
+    "hint": "每个输出 claim 最多保留的候选来源数量。",
+    "default": 30
   }
 }

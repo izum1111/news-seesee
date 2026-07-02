@@ -1,8 +1,8 @@
 name: astrbot_plugin_message_trace
 display_name: 消息追踪台
-desc: 记录并可视化 AstrBot 每条回复的生成路径、上下文来源、记忆注入、工具调用和插件处理链路。
-short_desc: Bot 消息生成过程审计与可视化
-version: 0.1.0
+desc: 记录并可视化 AstrBot 每条回复的生成路径、上下文来源、记忆注入、工具调用、插件处理链路和语义溯源结果。
+short_desc: Bot 消息生成过程审计、可视化与语义溯源
+version: 1.3.0
 author: Phrolova & Codex
 repo: ""
 astrbot_version: ">=4.16,<5"

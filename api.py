@@ -6,6 +6,7 @@ from quart import request
 
 from .classifier import bucket_segments
 from .models import error, ok
+from .provenance import SemanticProvenanceAnalyzer
 from .trace_store import TraceStore
 
 
@@ -29,12 +30,31 @@ class MessageTraceApi:
         )
         register(f"{base}/export", self.export, ["POST"], "Export message trace")
         register(f"{base}/clear", self.clear, ["POST"], "Clear message trace data")
+        register(
+            f"{base}/provenance",
+            self.provenance,
+            ["GET", "POST"],
+            "Analyze semantic provenance",
+        )
+        register(
+            f"{base}/provenance/run",
+            self.provenance_run,
+            ["GET"],
+            "Semantic provenance run detail",
+        )
+        register(
+            f"{base}/provenance/clear",
+            self.provenance_clear,
+            ["POST"],
+            "Clear semantic provenance results",
+        )
 
     async def overview(self) -> dict[str, Any]:
         messages = self.store.read_jsonl("messages.jsonl")
         events = self.store.read_jsonl("trace_events.jsonl")
         contexts = self.store.read_jsonl("context_segments.jsonl")
         tool_calls = self.store.read_jsonl("tool_calls.jsonl")
+        provenance = self.store.read_jsonl("semantic_provenance.jsonl")
         outbound_sources = {
             "plugin_direct_result",
             "direct_event_send",
@@ -67,6 +87,7 @@ class MessageTraceApi:
                     1 for item in contexts if item.get("category") == "unknown"
                 ),
                 "trace_events": len(events),
+                "semantic_provenance_runs": len(provenance),
                 "top_plugins": [],
             }
         )
@@ -177,6 +198,9 @@ class MessageTraceApi:
                     "trace_events": self.store.read_jsonl("trace_events.jsonl"),
                     "context_segments": self.store.read_jsonl("context_segments.jsonl"),
                     "tool_calls": self.store.read_jsonl("tool_calls.jsonl"),
+                    "semantic_provenance": self.store.read_jsonl(
+                        "semantic_provenance.jsonl"
+                    ),
                 }
             )
         message = next(
@@ -204,6 +228,11 @@ class MessageTraceApi:
                     for item in self.store.read_jsonl("tool_calls.jsonl")
                     if item.get("trace_id") == trace_id
                 ],
+                "semantic_provenance": [
+                    item
+                    for item in self.store.read_jsonl("semantic_provenance.jsonl")
+                    if item.get("message_id") == message_id
+                ],
             }
         )
 
@@ -214,6 +243,56 @@ class MessageTraceApi:
             return error("only scope=all is implemented in the MVP")
         deleted = await self.store.clear_all()
         return ok({"deleted": deleted})
+
+    async def provenance(self) -> dict[str, Any]:
+        analyzer = SemanticProvenanceAnalyzer(self.store, self.plugin.config)
+        if request.method == "GET":
+            message_id = str(request.args.get("id") or "").strip()
+            if not message_id:
+                return error("missing id")
+            result = await analyzer.latest_for_message(message_id)
+            return ok({"result": result, "status": "completed" if result else "empty"})
+
+        data = await request.get_json(silent=True) or {}
+        message_id = str(data.get("id") or data.get("message_id") or "").strip()
+        if not message_id:
+            return error("missing id")
+        try:
+            result = await analyzer.analyze(
+                message_id=message_id,
+                top_k=int(data.get("top_k") or 5),
+                mode=str(data.get("mode") or "standard"),
+                force=bool(data.get("force", False)),
+                options=data.get("options")
+                if isinstance(data.get("options"), dict)
+                else {},
+            )
+        except Exception as exc:
+            return error(str(exc))
+        return ok(
+            {
+                "run_id": result.get("id"),
+                "status": result.get("status", "completed"),
+                "result": result,
+            }
+        )
+
+    async def provenance_run(self) -> dict[str, Any]:
+        run_id = str(request.args.get("id") or "").strip()
+        if not run_id:
+            return error("missing id")
+        analyzer = SemanticProvenanceAnalyzer(self.store, self.plugin.config)
+        result = await analyzer.run_detail(run_id)
+        if not result:
+            return error("run not found")
+        return ok(result)
+
+    async def provenance_clear(self) -> dict[str, Any]:
+        data = await request.get_json(silent=True) or {}
+        message_id = str(data.get("message_id") or data.get("id") or "").strip()
+        analyzer = SemanticProvenanceAnalyzer(self.store, self.plugin.config)
+        result = await analyzer.clear(message_id)
+        return ok(result)
 
 
 def _int_arg(name: str, default: int) -> int:

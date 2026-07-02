@@ -104,6 +104,24 @@ class TraceStore:
         page = max(1, int(page or 1))
         page_size = min(200, max(1, int(page_size or 50)))
         messages = list(reversed(self.read_jsonl("messages.jsonl")))
+        recent_session_sends: dict[str, float] = {}
+        deduped_messages = []
+        for item in messages:
+            if item.get("source") == "session_send":
+                session = item.get("session") or {}
+                output = item.get("output") or {}
+                plain_text = " ".join(str(output.get("plain_text") or "").split())
+                session_key = str(
+                    session.get("unified_msg_origin") or session.get("session_id") or ""
+                )
+                dedupe_key = f"{session_key}:{plain_text}"
+                timestamp = float(item.get("sent_at") or item.get("created_at") or 0)
+                previous = recent_session_sends.get(dedupe_key)
+                if previous is not None and abs(previous - timestamp) <= 2.0:
+                    continue
+                recent_session_sends[dedupe_key] = timestamp
+            deduped_messages.append(item)
+        messages = deduped_messages
         if q:
             needle = q.lower()
             messages = [

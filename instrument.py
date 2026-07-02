@@ -1333,7 +1333,9 @@ class Tracer:
             "tool_choice",
             "request_max_retries",
         ]
-        positional = {name: args[index] for index, name in enumerate(names[: len(args)])}
+        positional = {
+            name: args[index] for index, name in enumerate(names[: len(args)])
+        }
         merged = {**positional, **kwargs}
         if merged.get("func_tool") is None and merged.get("tools") is not None:
             merged["func_tool"] = merged.get("tools")

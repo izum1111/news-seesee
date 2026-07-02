@@ -27,6 +27,7 @@ from .trace_store import TraceStore
 
 PLUGIN_NAME = "astrbot_plugin_message_trace"
 MAX_SEND_DEDUPE_KEYS = 5000
+SEND_MESSAGE_DEDUPE_WINDOW = 2.0
 
 
 class MessageTracePlugin(Star):
@@ -51,6 +52,7 @@ class MessageTracePlugin(Star):
         self._last_request_id_by_trace: dict[str, str] = {}
         self._tool_started_at: dict[str, float] = {}
         self._message_ids_by_send: set[str] = set()
+        self._recent_message_writes: dict[str, float] = {}
         self._llm_by_trace: dict[str, dict[str, Any]] = {}
 
     async def initialize(self) -> None:
@@ -214,6 +216,14 @@ class MessageTracePlugin(Star):
             return
         identity = payload.get("event") or {}
         plain_text = self._plain_text_from_core_message(message_snapshot)
+        message_key = self._message_dedupe_key(
+            trace_id=trace_id,
+            source="direct_event_send",
+            session_id=str(identity.get("unified_msg_origin", "")),
+            plain_text=plain_text,
+        )
+        if self._is_recent_message_duplicate(message_key, payload.get("time")):
+            return
         message_id = new_id("msg")
         await self.store.append_jsonl(
             "messages.jsonl",
@@ -280,6 +290,18 @@ class MessageTracePlugin(Star):
         platform = payload.get("platform") or {}
         status = str(payload.get("status") or "sent")
         message_type_text = str(session.get("message_type", ""))
+        session_key = str(session.get("unified_msg_origin", "")) or (
+            f"{platform.get('id', '') or session.get('platform_id', '')}:"
+            f"{session.get('session_id', '')}"
+        )
+        message_key = self._message_dedupe_key(
+            trace_id="",
+            source="session_send",
+            session_id=session_key,
+            plain_text=plain_text,
+        )
+        if self._is_recent_message_duplicate(message_key, payload.get("time")):
+            return
         message_id = new_id("msg")
         llm_state = self._llm_by_trace.get(trace_id, {})
 
@@ -919,3 +941,41 @@ class MessageTracePlugin(Star):
             return
         for key in list(self._message_ids_by_send)[:overflow]:
             self._message_ids_by_send.discard(key)
+
+    def _message_dedupe_key(
+        self, *, trace_id: str, source: str, session_id: str, plain_text: str
+    ) -> str:
+        """Build a short-lived dedupe key for outbound message rows.
+
+        Args:
+            trace_id: Trace id for event-send rows, or empty for session sends.
+            source: Message source written to ``messages.jsonl``.
+            session_id: Unified session identifier when available.
+            plain_text: Rendered outbound text.
+
+        Returns:
+            Stable key for detecting duplicate instrumentation emissions.
+        """
+        compact_text = " ".join(str(plain_text or "").split())
+        return f"{trace_id}:{source}:{session_id}:{compact_text}"
+
+    def _is_recent_message_duplicate(self, key: str, timestamp: Any) -> bool:
+        """Return whether the same outbound message was just written.
+
+        Args:
+            key: Value from ``_message_dedupe_key``.
+            timestamp: Event timestamp, falling back to current time.
+
+        Returns:
+            True when a matching message row was written within the window.
+        """
+        now = float(timestamp or now_ts())
+        stale_before = now - SEND_MESSAGE_DEDUPE_WINDOW
+        for item_key, item_time in list(self._recent_message_writes.items()):
+            if item_time < stale_before:
+                self._recent_message_writes.pop(item_key, None)
+        previous = self._recent_message_writes.get(key)
+        if previous is not None and abs(now - previous) <= SEND_MESSAGE_DEDUPE_WINDOW:
+            return True
+        self._recent_message_writes[key] = now
+        return False
