@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+.ruff_cache/
+
+data/
+payloads/
+*.jsonl
+
+.venv/
+venv/
+env/
+
+.idea/
+.vscode/
